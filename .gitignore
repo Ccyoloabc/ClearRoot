@@ -1,0 +1,10 @@
+/target
+/dist
+**/*.rs.bk
+*.pdb
+*.log
+clearroot.toml
+config.toml
+*.broken.*
+.DS_Store
+Thumbs.db
