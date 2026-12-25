@@ -1,7 +1,12 @@
 use crate::config::{HotkeyConfig, Language};
-use crate::core::win_util::{to_wide_null, IPC_WINDOW_CLASS, WM_CLEARROOT_WAKE};
+use crate::core::win_util::{
+    find_own_main_hwnd, to_wide_null, win32_hide_window, win32_is_visible, win32_post_close,
+    win32_show_and_focus, IPC_WINDOW_CLASS, WM_CLEARROOT_WAKE,
+};
 use crate::i18n::tr;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows::core::PCWSTR;
@@ -77,11 +82,20 @@ pub struct TrayHotkeyController {
     join_handle: Option<JoinHandle<()>>,
 }
 
+pub struct TraySharedFlags {
+    pub main_hwnd: Arc<AtomicIsize>,
+    pub is_visible: Arc<AtomicBool>,
+    pub force_scan_now: Arc<AtomicBool>,
+    pub recording_hotkey: Arc<AtomicBool>,
+    pub quit_requested: Arc<AtomicBool>,
+}
+
 impl TrayHotkeyController {
     pub fn spawn(
         initial_hotkey: HotkeyConfig,
         initial_lang: Language,
         retry_hotkey_on_elevate: bool,
+        shared: TraySharedFlags,
         on_event: Box<dyn Fn(TrayEvent) + Send + 'static>,
     ) -> (Self, Result<(), u32>) {
         let (cmd_tx, cmd_rx) = mpsc::channel::<TrayCommand>();
@@ -94,6 +108,7 @@ impl TrayHotkeyController {
                     initial_hotkey,
                     initial_lang,
                     retry_hotkey_on_elevate,
+                    shared,
                     cmd_rx,
                     ready_tx,
                     on_event,
@@ -182,6 +197,7 @@ impl TrayHotkeyController {
 
 struct LoopState {
     cmd_rx: Receiver<TrayCommand>,
+    shared: TraySharedFlags,
     on_event: Box<dyn Fn(TrayEvent) + Send + 'static>,
     lang: Language,
     current_icon: HICON,
@@ -198,6 +214,7 @@ fn run_win32_loop(
     initial_hotkey: HotkeyConfig,
     initial_lang: Language,
     retry_hotkey_on_elevate: bool,
+    shared: TraySharedFlags,
     cmd_rx: Receiver<TrayCommand>,
     ready_tx: Sender<(isize, Result<(), u32>)>,
     on_event: Box<dyn Fn(TrayEvent) + Send + 'static>,
@@ -260,6 +277,7 @@ fn run_win32_loop(
         STATE.with(|s| {
             *s.borrow_mut() = Some(LoopState {
                 cmd_rx,
+                shared,
                 on_event,
                 lang: initial_lang,
                 current_icon: icon,
@@ -316,12 +334,12 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_ID {
-                emit(TrayEvent::TogglePanel);
+                handle_direct_toggle();
             }
             LRESULT(0)
         }
         WM_CLEARROOT_WAKE => {
-            emit(TrayEvent::ShowPanel);
+            handle_direct_show(TrayEvent::ShowPanel);
             LRESULT(0)
         }
         WM_QUERYENDSESSION => {
@@ -337,7 +355,7 @@ unsafe extern "system" fn wnd_proc(
         WM_TRAY_CALLBACK => {
             let evt = (lparam.0 & 0xFFFF) as u32;
             match evt {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => emit(TrayEvent::TogglePanel),
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => handle_direct_toggle(),
                 WM_RBUTTONUP => show_tray_context_menu(hwnd),
                 _ => {}
             }
@@ -346,10 +364,10 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             match id {
-                MENU_ID_OPEN => emit(TrayEvent::ShowPanel),
+                MENU_ID_OPEN => handle_direct_show(TrayEvent::ShowPanel),
                 MENU_ID_TRIM => emit(TrayEvent::TrimCache),
-                MENU_ID_SETTINGS => emit(TrayEvent::OpenSettings),
-                MENU_ID_QUIT => emit(TrayEvent::Quit),
+                MENU_ID_SETTINGS => handle_direct_show(TrayEvent::OpenSettings),
+                MENU_ID_QUIT => handle_direct_quit(),
                 _ => {}
             }
             LRESULT(0)
@@ -359,6 +377,70 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn resolve_main_hwnd(shared: &TraySharedFlags) -> isize {
+    let cur = shared.main_hwnd.load(Ordering::Relaxed);
+    if cur != 0 {
+        return cur;
+    }
+    if let Some(found) = find_own_main_hwnd() {
+        shared.main_hwnd.store(found, Ordering::Relaxed);
+        found
+    } else {
+        0
+    }
+}
+
+/// Directly toggles ClearRoot's OS HWND right on the WM_HOTKEY / Tray thread.
+fn handle_direct_toggle() {
+    STATE.with(|s| {
+        let borrow = s.borrow();
+        let Some(st) = borrow.as_ref() else { return };
+        if st.shared.recording_hotkey.load(Ordering::Relaxed) {
+            return;
+        }
+        let main_hwnd = resolve_main_hwnd(&st.shared);
+        if win32_is_visible(main_hwnd) {
+            st.shared.is_visible.store(false, Ordering::Relaxed);
+            win32_hide_window(main_hwnd);
+            (st.on_event)(TrayEvent::TogglePanel);
+        } else {
+            st.shared.is_visible.store(true, Ordering::Relaxed);
+            st.shared.force_scan_now.store(true, Ordering::Relaxed);
+            win32_show_and_focus(main_hwnd);
+            (st.on_event)(TrayEvent::ShowPanel);
+        }
+    });
+}
+
+fn handle_direct_show(ev: TrayEvent) {
+    STATE.with(|s| {
+        let borrow = s.borrow();
+        let Some(st) = borrow.as_ref() else { return };
+        let main_hwnd = resolve_main_hwnd(&st.shared);
+        st.shared.is_visible.store(true, Ordering::Relaxed);
+        st.shared.force_scan_now.store(true, Ordering::Relaxed);
+        win32_show_and_focus(main_hwnd);
+        (st.on_event)(ev);
+    });
+}
+
+fn handle_direct_quit() {
+    STATE.with(|s| {
+        let borrow = s.borrow();
+        let Some(st) = borrow.as_ref() else { return };
+        st.shared.quit_requested.store(true, Ordering::Relaxed);
+        let main_hwnd = resolve_main_hwnd(&st.shared);
+        (st.on_event)(TrayEvent::Quit);
+        // Post async wake + close to UI thread, then immediately quit this tray message loop
+        // so UI thread's `tray.shutdown().join()` NEVER deadlocks!
+        win32_show_and_focus(main_hwnd);
+        win32_post_close(main_hwnd);
+    });
+    unsafe {
+        PostQuitMessage(0);
     }
 }
 

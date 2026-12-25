@@ -5,8 +5,11 @@ use crate::core::killer::{execute_safe_kill, freeze_processes, resume_processes,
 use crate::core::trimmer::IdleTrimmer;
 use crate::core::types::{format_bytes, ProcessInfo, ProcessKey, SystemSnapshot};
 use crate::core::whitelist::whitelist_entry_matches_proc;
-use crate::core::win_util::{apply_process_priority, relaunch_as_admin, sync_autostart};
-use crate::tray_hotkey::{TrayEvent, TrayHotkeyController, TrayStatusTier};
+use crate::core::win_util::{
+    apply_process_priority, find_own_main_hwnd, relaunch_as_admin, sync_autostart,
+    win32_hide_window, win32_show_and_focus,
+};
+use crate::tray_hotkey::{TrayEvent, TrayHotkeyController, TraySharedFlags, TrayStatusTier};
 use crate::ui::alert_card::{render_alert_viewport, AlertAction, AlertController};
 use crate::ui::main_panel::{render_main_panel, MainPanelState, MainTab, PanelAction};
 use crate::ui::settings::{render_settings, set_hotkey_feedback, SettingsAction, SettingsState};
@@ -14,7 +17,7 @@ use crate::ui::theme::{apply_theme, configure_fonts};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashSet;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -69,6 +72,9 @@ pub struct ClearRootApp {
     worker_tx: Sender<WorkerJob>,
     worker_rx: Receiver<WorkerResult>,
     is_visible: Arc<AtomicBool>,
+    main_hwnd: Arc<AtomicIsize>,
+    recording_hotkey_flag: Arc<AtomicBool>,
+    quit_requested_flag: Arc<AtomicBool>,
     force_scan_now: Arc<AtomicBool>,
     stop_worker: Arc<AtomicBool>,
     active_view: ActiveView,
@@ -99,6 +105,9 @@ impl ClearRootApp {
         let config = Arc::new(RwLock::new(cfg.clone()));
         let snapshot = Arc::new(RwLock::new(Arc::new(SystemSnapshot::default())));
         let is_visible = Arc::new(AtomicBool::new(!start_minimized));
+        let main_hwnd = Arc::new(AtomicIsize::new(find_own_main_hwnd().unwrap_or(0)));
+        let recording_hotkey_flag = Arc::new(AtomicBool::new(false));
+        let quit_requested_flag = Arc::new(AtomicBool::new(false));
         let force_scan_now = Arc::new(AtomicBool::new(!start_minimized));
         let stop_worker = Arc::new(AtomicBool::new(false));
         let frozen_keys = Arc::new(Mutex::new(HashSet::<ProcessKey>::new()));
@@ -120,6 +129,13 @@ impl ClearRootApp {
             cfg.hotkey.clone(),
             cfg.language,
             elevated_relaunch,
+            TraySharedFlags {
+                main_hwnd: Arc::clone(&main_hwnd),
+                is_visible: Arc::clone(&is_visible),
+                force_scan_now: Arc::clone(&force_scan_now),
+                recording_hotkey: Arc::clone(&recording_hotkey_flag),
+                quit_requested: Arc::clone(&quit_requested_flag),
+            },
             Box::new(move |ev| {
                 let _ = tray_tx.send(ev);
                 ctx_for_tray.request_repaint();
@@ -128,6 +144,7 @@ impl ClearRootApp {
         let tray = Arc::new(Mutex::new(tray_ctrl));
 
         let mut settings_state = SettingsState::default();
+        let mut main_state = MainPanelState::default();
         if let Err(code) = hk_res {
             set_hotkey_feedback(
                 &mut settings_state,
@@ -135,9 +152,23 @@ impl ClearRootApp {
                 cfg.language,
                 &cfg.hotkey.display_string(),
             );
+            // Also surface hotkey conflict visibly on Main Panel so user immediately knows!
+            let conflict_msg = if cfg.language == Language::ZhCn {
+                format!(
+                    "⚠ 全局快捷键 {} 已被其他软件占用（错误 {}），请点右上角「⚙ 设置」更换快捷键",
+                    cfg.hotkey.display_string(),
+                    code
+                )
+            } else {
+                format!(
+                    "⚠ Hotkey {} is already in use by another app (err {}). Change it in Settings.",
+                    cfg.hotkey.display_string(),
+                    code
+                )
+            };
+            main_state.status_toast = Some((false, conflict_msg));
         }
 
-        let mut main_state = MainPanelState::default();
         if let Some(recovered) = &config_store.recovered_from_corrupt {
             main_state.status_toast = Some((
                 false,
@@ -394,6 +425,9 @@ impl ClearRootApp {
             worker_tx,
             worker_rx,
             is_visible,
+            main_hwnd,
+            recording_hotkey_flag,
+            quit_requested_flag,
             force_scan_now,
             stop_worker,
             active_view: ActiveView::Main,
@@ -407,20 +441,32 @@ impl ClearRootApp {
         }
     }
 
+    fn ensure_main_hwnd(&self) -> isize {
+        let cur = self.main_hwnd.load(Ordering::Relaxed);
+        if cur != 0 {
+            return cur;
+        }
+        if let Some(found) = find_own_main_hwnd() {
+            self.main_hwnd.store(found, Ordering::Relaxed);
+            found
+        } else {
+            0
+        }
+    }
+
     fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
+        let hwnd = self.ensure_main_hwnd();
         self.is_visible.store(visible, Ordering::Relaxed);
         if visible {
             self.force_scan_now.store(true, Ordering::Relaxed);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            win32_show_and_focus(hwnd);
             ctx.request_repaint();
         } else {
             self.main_state.pending_confirm_group = None;
             self.main_state.pending_confirm_port = None;
             self.main_state.pending_confirm_tree_pid = None;
             self.main_state.cached_journal = None; // Drop journal from RAM on hide!
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            win32_hide_window(hwnd);
             // Reclaim inactive UI/font working-set pages immediately when hiding to tray!
             unsafe {
                 let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(
@@ -434,20 +480,24 @@ impl ClearRootApp {
         while let Ok(ev) = self.tray_rx.try_recv() {
             match ev {
                 TrayEvent::TogglePanel => {
-                    // M5: Do NOT hide Settings mid-hotkey-recording when user presses current hotkey!
-                    if self.active_view == ActiveView::Settings && self.settings_state.recording_hotkey {
-                        continue;
+                    // Window visibility was already toggled natively on the WM_HOTKEY/Tray thread;
+                    // just clear transient panel state if now hidden!
+                    if !self.is_visible.load(Ordering::Relaxed) {
+                        self.main_state.pending_confirm_group = None;
+                        self.main_state.pending_confirm_port = None;
+                        self.main_state.pending_confirm_tree_pid = None;
+                        self.main_state.cached_journal = None;
                     }
-                    let cur = self.is_visible.load(Ordering::Relaxed);
-                    self.set_window_visible(ctx, !cur);
                 }
                 TrayEvent::ShowPanel => {
                     self.active_view = ActiveView::Main;
-                    self.set_window_visible(ctx, true);
+                    self.force_scan_now.store(true, Ordering::Relaxed);
+                    ctx.request_repaint();
                 }
                 TrayEvent::OpenSettings => {
                     self.active_view = ActiveView::Settings;
-                    self.set_window_visible(ctx, true);
+                    self.force_scan_now.store(true, Ordering::Relaxed);
+                    ctx.request_repaint();
                 }
                 TrayEvent::TrimCache => {
                     self.dispatch_trim_cache();
@@ -461,6 +511,8 @@ impl ClearRootApp {
                     self.stop_worker.store(true, Ordering::Relaxed);
                     self.tray.lock().shutdown();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    // Clean fast exit after tray icon is removed and all frozen processes are resumed.
+                    std::process::exit(0);
                 }
             }
         }
@@ -553,11 +605,16 @@ impl Drop for ClearRootApp {
 
 impl eframe::App for ClearRootApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let _ = self.ensure_main_hwnd();
         if !self.applied_initial_visibility {
             self.applied_initial_visibility = true;
             if self.start_minimized {
                 self.set_window_visible(ctx, false);
             }
+        }
+
+        if self.quit_requested_flag.load(Ordering::Relaxed) {
+            self.should_quit = true;
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.should_quit {
@@ -570,6 +627,11 @@ impl eframe::App for ClearRootApp {
         if self.should_quit {
             return;
         }
+
+        self.recording_hotkey_flag.store(
+            self.active_view == ActiveView::Settings && self.settings_state.recording_hotkey,
+            Ordering::Relaxed,
+        );
 
         // H9: O(1) Arc refcount clone instead of deep-cloning 300+ processes every UI frame!
         let snap = Arc::clone(&self.snapshot.read());
