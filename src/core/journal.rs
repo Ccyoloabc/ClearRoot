@@ -470,7 +470,11 @@ mod tests {
         let mut collector = SystemCollector::new();
         let snap = collector.collect(&cfg, true);
         assert!(snap.ram_total_bytes > 4 * 1024 * 1024 * 1024);
-        assert!(!snap.gpus.is_empty());
+        // CI runners (windows-latest) report no real GPU: only require a
+        // non-empty GPU list when the machine reports a hardware adapter.
+        if !crate::core::gpu::pdh_dxgi::enumerate_dxgi_adapters().is_empty() {
+            assert!(!snap.gpus.is_empty());
+        }
         assert!(!snap.groups.is_empty());
 
         let found = snap

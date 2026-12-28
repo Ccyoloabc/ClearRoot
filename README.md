@@ -97,7 +97,7 @@ cargo build --release
 # Output: target\release\clearroot.exe
 ```
 
-> Note: CI (`.github/workflows/release.yml`) currently runs `cargo test` without `--test-threads=1`. If a CI run flakes, that is the first thing to align.
+> Note: CI (`.github/workflows/release.yml`) runs `cargo test --verbose -- --test-threads=1`, same as the local command above.
 
 ---
 

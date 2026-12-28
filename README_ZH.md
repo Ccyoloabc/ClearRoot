@@ -97,7 +97,7 @@ cargo build --release
 # 输出单文件：target\release\clearroot.exe
 ```
 
-> 注意：CI（`.github/workflows/release.yml`）现在跑的是不带 `--test-threads=1` 的 `cargo test`。如果 CI 第一次跑测试不稳，先对齐这一处。
+> 注意：CI（`.github/workflows/release.yml`）里跑的是 `cargo test --verbose -- --test-threads=1`，和上面本地命令一致。
 
 ---
 

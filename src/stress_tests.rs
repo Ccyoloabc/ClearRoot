@@ -343,11 +343,23 @@ fn stress_6_port_radar_live_server_kill_and_rebind() {
         .spawn()
         .expect("spawn node http server");
     let srv_pid = srv.id();
-    std::thread::sleep(Duration::from_millis(500));
 
     let cfg = AppConfig::default();
     let mut collector = SystemCollector::new();
-    let snap = collector.collect(&cfg, true);
+    // The Node server may need a moment to become visible to the collector;
+    // poll until its port binding appears (up to ~5 s) instead of one shot.
+    let mut snap = collector.collect(&cfg, true);
+    for _ in 0..10 {
+        if snap
+            .port_bindings
+            .iter()
+            .any(|b| b.port == port && b.pid == srv_pid)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        snap = collector.collect(&cfg, true);
+    }
 
     assert!(
         snap.port_bindings.iter().any(|b| b.port == port && b.pid == srv_pid),
