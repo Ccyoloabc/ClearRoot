@@ -22,7 +22,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Run unit tests
-        run: cargo test --verbose
+        run: cargo test --verbose -- --test-threads=1
 
       - name: Build release single-file executable
         run: cargo build --release --target x86_64-pc-windows-msvc

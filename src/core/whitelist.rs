@@ -209,7 +209,7 @@ mod tests {
         let daily_debug = dummy_proc(
             "chrome.exe",
             Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-            Some(r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="C:\Users\Alice\AppData\Local\Google\Chrome\User Data" --remote-debugging-port=9222"#),
+            Some(r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="C:\Users\ExampleUser\AppData\Local\Google\Chrome\User Data" --remote-debugging-port=9222"#),
         );
         assert!(!is_headless_or_agent_browser(&daily_debug));
 
@@ -241,7 +241,7 @@ mod tests {
         }];
         let mut procs = vec![
             dummy_proc("antigravity.exe", None, None),
-            dummy_proc("node.exe", None, Some(r"node.exe C:\Users\x\.gemini\antigravity\mcp.js")),
+            dummy_proc("node.exe", None, Some(r"node.exe C:\Users\ExampleUser\.gemini\antigravity\mcp.js")),
         ];
         annotate_protection_and_risks(&mut procs, &wl);
         assert_eq!(procs[0].protection, ProtectionLevel::UserProtected);
